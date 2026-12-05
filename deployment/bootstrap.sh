@@ -110,6 +110,7 @@ ensure_user_and_dirs() {
 
 sync_repo() {
   log "Syncing application source (${REPO_BRANCH}) into ${REPO_DIR}"
+  git config --system --add safe.directory "${REPO_DIR}" || true
   if [[ -d "${REPO_DIR}/.git" ]]; then
     git -C "${REPO_DIR}" fetch --all --prune
     git -C "${REPO_DIR}" checkout "${REPO_BRANCH}"

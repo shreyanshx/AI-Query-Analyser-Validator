@@ -12,6 +12,7 @@ not from executing the query or reading an EXPLAIN plan.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 import sqlglot
@@ -240,14 +241,15 @@ def rule_non_sargable_function(
     return findings
 
 
-def rule_missing_join_condition(
-    expression: exp.Expression, schema: NormalizedSchema | None
+def _rule_missing_join_with_sql_hint(
+    expression: exp.Expression,
+    schema: NormalizedSchema | None,
+    has_explicit_cross_join: bool,
 ) -> list[Optimization]:
-    """Detect implicit cross joins / joins missing an ON (or USING) condition."""
+    """Detect implicit cross joins across both SQLGlot 25 and SQLGlot 30+ ASTs."""
     findings: list[Optimization] = []
     for join in expression.find_all(exp.Join):
-        if join.kind == "CROSS":
-            # Explicit CROSS JOIN is intentional; do not flag.
+        if join.kind == "CROSS" and has_explicit_cross_join:
             continue
         has_on = join.args.get("on") is not None
         has_using = bool(join.args.get("using"))
@@ -264,6 +266,13 @@ def rule_missing_join_condition(
                 )
             )
     return findings
+
+
+def rule_missing_join_condition(
+    expression: exp.Expression, schema: NormalizedSchema | None
+) -> list[Optimization]:
+    """Detect implicit cross joins / joins missing an ON (or USING) condition."""
+    return _rule_missing_join_with_sql_hint(expression, schema, has_explicit_cross_join=True)
 
 
 def rule_unbounded_select(
@@ -326,11 +335,17 @@ class RuleBasedOptimizer:
             return []
 
         findings: list[Optimization] = []
+        has_explicit_cross_join = bool(re.search(r"(?i)\bcross\s+join\b", sql))
         for statement in statements:
             if statement is None:
                 continue
             for rule in self.RULES:
-                findings.extend(rule(statement, schema))
+                if rule is rule_missing_join_condition:
+                    findings.extend(
+                        _rule_missing_join_with_sql_hint(statement, schema, has_explicit_cross_join)
+                    )
+                else:
+                    findings.extend(rule(statement, schema))
         return findings
 
     def rewritten_sql(self, optimizations: list[Optimization]) -> str | None:
