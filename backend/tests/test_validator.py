@@ -105,6 +105,17 @@ def test_subquery_alias_is_not_unknown_table_alias(validator: SqlValidator, sche
     assert result.schema_errors == []
 
 
+def test_select_alias_in_order_by_is_valid(validator: SqlValidator, schema) -> None:
+    sql = (
+        "SELECT u.id, u.email, COUNT(o.id) AS total_orders "
+        "FROM users u JOIN orders o ON u.id = o.user_id "
+        "GROUP BY u.id, u.email ORDER BY total_orders DESC LIMIT 5"
+    )
+    result = validator.validate(sql, schema=schema)
+    assert result.is_valid, result
+    assert result.schema_errors == []
+
+
 def test_valid_join_against_schema(validator: SqlValidator, schema) -> None:
     sql = "SELECT u.email, o.total FROM users u JOIN orders o ON u.id = o.user_id"
     result = validator.validate(sql, schema=schema)

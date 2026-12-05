@@ -219,6 +219,9 @@ class SqlValidator:
 
         table_columns = self._schema_lookup(schema)
         cte_names, subquery_aliases = self._collect_scope_names(parsed)
+        select_aliases: set[str] = {
+            a.alias.lower() for a in parsed.find_all(exp.Alias) if a.alias
+        }
 
         created_table = self._created_table_name(parsed)
         local_scope_names: set[str] = set(cte_names)
@@ -269,6 +272,8 @@ class SqlValidator:
                 tbl for tbl in real_tables_in_query if col_name in table_columns.get(tbl, set())
             ]
             if not owning_tables:
+                if col_name in select_aliases:
+                    continue
                 has_scope_source = bool(scope_qualifiers)
                 if real_tables_in_query and not has_scope_source:
                     schema_errors.append(f"Unknown column: {column.name}")
