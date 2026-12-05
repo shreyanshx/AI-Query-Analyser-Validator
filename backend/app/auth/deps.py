@@ -30,7 +30,8 @@ def get_verifier(request: Request) -> CognitoVerifier:
     """Return the CognitoVerifier stored on the app, creating a default one."""
     verifier = getattr(request.app.state, "cognito_verifier", None)
     if verifier is None:
-        verifier = CognitoVerifier()
+        settings = getattr(request.app.state, "settings", None)
+        verifier = CognitoVerifier(settings=settings)
         request.app.state.cognito_verifier = verifier
     return verifier
 
@@ -44,11 +45,6 @@ def get_current_user(
 
     verifier = get_verifier(request)
 
-    # Fail closed on a misconfigured deployment: without both the Cognito user
-    # pool id and app client id we cannot validate issuer and audience/client
-    # id, so protected routes must refuse to serve rather than accept any
-    # Cognito-signed token. Surface this as 503 (server misconfiguration) rather
-    # than 401 so the operational cause is unambiguous.
     if not verifier.settings.cognito_fully_configured:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

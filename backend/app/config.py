@@ -32,7 +32,7 @@ def load_secrets_from_secrets_manager() -> None:
     if not secret_id:
         return
 
-    region = os.environ.get("AWS_REGION", "us-east-1")
+    region = os.environ.get("AWS_REGION", "ap-south-1")
     try:
         import boto3  # imported lazily; optional at runtime
 
@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     )
 
     # AWS / Cognito
-    AWS_REGION: str = "us-east-1"
+    AWS_REGION: str = "ap-south-1"
     COGNITO_USER_POOL_ID: str = ""
     COGNITO_APP_CLIENT_ID: str = ""
     # Which token_use value to require: "access" (default) or "id".
@@ -79,6 +79,20 @@ class Settings(BaseSettings):
     BEDROCK_REGION: str = ""
     BEDROCK_MODEL_ID: str = ""
     AI_PROVIDER_ORDER: str = "gemini,bedrock,openai,anthropic"
+
+    # Database catalog & IAM Read-Only authentication
+    IAM_DB_AUTH_ENABLED: bool = True
+    IAM_DB_USERNAME: str = "aiqav_readonly"
+    DEFAULT_DB_NAME: str = "aiqavdb"
+    RDS_AUTO_DISCOVERY: bool = True
+    RDS_DISCOVERY_CACHE_TTL_SECONDS: int = 60
+    # Optional JSON array of preconfigured DB descriptors.
+    MANAGED_DATABASES_JSON: str = ""
+
+    # Read-only query execution guardrails
+    READ_ONLY_EXECUTION_ENABLED: bool = True
+    QUERY_ROW_LIMIT: int = 200
+    QUERY_TIMEOUT_SECONDS: int = 10
 
     # Schema caching
     SCHEMA_CACHE_TTL_SECONDS: int = 300
@@ -105,15 +119,13 @@ class Settings(BaseSettings):
 
     @property
     def cognito_fully_configured(self) -> bool:
-        """True only when BOTH the user pool id and app client id are set.
-
-        Both are required to make JWT verification airtight: the pool id derives
-        the issuer (and JWKS URL), and the app client id scopes a token to this
-        application via the audience / ``client_id`` check. If either is missing,
-        protected routes must fail closed rather than accept any Cognito-signed
-        token (see :meth:`CognitoVerifier.verify_token`).
-        """
-        return bool(self.COGNITO_USER_POOL_ID) and bool(self.COGNITO_APP_CLIENT_ID)
+        """True only when pool id, client id, and a valid token_use are set."""
+        valid_token_use = self.COGNITO_TOKEN_USE.strip().lower() in ("access", "id")
+        return (
+            bool(self.COGNITO_USER_POOL_ID)
+            and bool(self.COGNITO_APP_CLIENT_ID)
+            and valid_token_use
+        )
 
     @property
     def cors_is_localhost_default(self) -> bool:

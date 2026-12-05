@@ -98,6 +98,13 @@ def test_table_alias_is_not_unknown_table(validator: SqlValidator, schema) -> No
     assert result.schema_errors == []
 
 
+def test_subquery_alias_is_not_unknown_table_alias(validator: SqlValidator, schema) -> None:
+    sql = "SELECT sub.id FROM (SELECT id FROM users) AS sub WHERE sub.id = 1"
+    result = validator.validate(sql, schema=schema)
+    assert result.is_valid, result
+    assert result.schema_errors == []
+
+
 def test_valid_join_against_schema(validator: SqlValidator, schema) -> None:
     sql = "SELECT u.email, o.total FROM users u JOIN orders o ON u.id = o.user_id"
     result = validator.validate(sql, schema=schema)

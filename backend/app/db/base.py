@@ -1,8 +1,9 @@
 """Abstract database adapter interface.
 
-Adapters are used ONLY for connection checks, read-only schema introspection,
-and opt-in data sampling. They must never execute user-entered or AI-generated
-SQL. All catalog queries are read-only and parameterized.
+Adapters support connection verification, read-only schema/header
+introspection, opt-in column sampling, and strictly read-only ``SELECT`` query
+execution (enforced at both the SQLGlot AST layer and the database IAM role /
+read-only transaction layer). DML/DDL statements are never executed.
 """
 
 from __future__ import annotations
@@ -31,3 +32,16 @@ class DBAdapter(ABC):
     @abstractmethod
     def sample_column(self, table: str, column: str, limit: int = 20) -> list[Any]:
         """Return up to ``limit`` sample values for opt-in data sampling."""
+
+    def execute_readonly_query(
+        self,
+        sql: str,
+        limit: int = 100,
+        timeout_seconds: int = 10,
+    ) -> tuple[list[str], list[list[Any]], bool]:
+        """Execute a pre-validated read-only SELECT query inside a read-only session.
+
+        Returns ``(columns, rows, truncated)``. Subclasses that support live
+        connections override this method.
+        """
+        raise NotImplementedError("Read-only query execution is not implemented for this adapter")

@@ -1,9 +1,8 @@
 """Google Gemini provider (Generative Language REST API).
 
-Uses the API key from settings via httpx. HTTP 429 and 5xx and request
-timeouts map to :class:`ProviderUnavailable` so the orchestrator falls back to
-the next provider. The API key is sent only in the request and never placed on
-the returned :class:`AISuggestion`.
+Uses the ``x-goog-api-key`` request header via httpx so the API key never
+appears in request URLs or access logs. HTTP 429, 5xx, and request timeouts map
+to :class:`ProviderUnavailable` so the orchestrator falls back cleanly.
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from app.ai.base import (
 from app.ai.prompt import PromptContext, build_prompt, parse_response
 
 _API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
-_DEFAULT_MODEL = "gemini-1.5-flash"
+_DEFAULT_MODEL = "gemini-2.0-flash"
 _TIMEOUT = 30.0
 
 
@@ -43,11 +42,11 @@ class GeminiProvider(AIProvider):
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
         }
-        params = {"key": self.settings.GEMINI_API_KEY}
+        headers = {"x-goog-api-key": self.settings.GEMINI_API_KEY}
 
         try:
             async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-                resp = await client.post(url, json=payload, params=params)
+                resp = await client.post(url, json=payload, headers=headers)
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             raise ProviderUnavailable(f"gemini request failed: {type(exc).__name__}") from exc
 
@@ -59,7 +58,6 @@ class GeminiProvider(AIProvider):
         data = resp.json()
         candidates = data.get("candidates") or []
         if not candidates:
-            # No candidate often means the prompt was blocked by safety filters.
             feedback = data.get("promptFeedback") or {}
             if feedback.get("blockReason"):
                 raise ProviderRefusal(f"gemini refused: {feedback.get('blockReason')}")

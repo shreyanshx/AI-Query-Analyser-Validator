@@ -1,12 +1,10 @@
-"""Amazon Bedrock provider (bedrock-runtime invoke_model).
+"""Amazon Bedrock provider (Converse API with invoke_model compatibility).
 
 Authentication uses the boto3 default credential chain - on EC2 this is the
-instance IAM role, so there is NO static API key. ``is_configured`` reflects
-whether a region and model id are present. Throttling / server / timeout
-errors from botocore map to :class:`ProviderUnavailable`.
-
-The request body follows the Anthropic-on-Bedrock message schema, which is the
-schema used by the Claude models referenced by ``BEDROCK_MODEL_ID``.
+instance IAM role, so there is NO static API key. Uses the model-agnostic
+``converse`` API when available (supporting Amazon Nova, Anthropic Claude, and
+cross-region inference profiles such as ``apac.amazon.nova-lite-v1:0``), and
+falls back to ``invoke_model`` for legacy/stubbed clients.
 """
 
 from __future__ import annotations
@@ -23,7 +21,6 @@ from app.ai.base import (
 )
 from app.ai.prompt import PromptContext, build_prompt, parse_response
 
-# botocore error codes that indicate a transient / retryable condition.
 _UNAVAILABLE_ERROR_CODES = {
     "ThrottlingException",
     "TooManyRequestsException",
@@ -35,7 +32,6 @@ _UNAVAILABLE_ERROR_CODES = {
     "ModelNotReadyException",
     "ModelStreamErrorException",
 }
-# Codes indicating the requested model is unavailable -> fall back.
 _MODEL_UNAVAILABLE_CODES = {
     "ResourceNotFoundException",
     "ModelNotReadyException",
@@ -43,7 +39,7 @@ _MODEL_UNAVAILABLE_CODES = {
 
 
 class BedrockProvider(AIProvider):
-    """Bedrock provider backed by ``bedrock-runtime`` ``invoke_model``."""
+    """Bedrock provider backed by ``bedrock-runtime``."""
 
     name = "bedrock"
 
@@ -59,16 +55,33 @@ class BedrockProvider(AIProvider):
         """Synchronous boto3 call executed in a worker thread."""
         from botocore.exceptions import BotoCoreError, ClientError
 
-        body = json.dumps(
-            {
-                "anthropic_version": "bedrock-2023-05-31",
-                "max_tokens": 1024,
-                "temperature": 0.1,
-                "messages": [{"role": "user", "content": prompt}],
-            }
-        )
         try:
             client = self._client()
+            if hasattr(client, "converse"):
+                resp = client.converse(
+                    modelId=self.settings.BEDROCK_MODEL_ID,
+                    messages=[{"role": "user", "content": [{"text": prompt}]}],
+                    inferenceConfig={"maxTokens": 1024, "temperature": 0.1},
+                )
+                stop_reason = resp.get("stopReason", "")
+                msg_content = (resp.get("output") or {}).get("message", {}).get("content") or []
+                return {
+                    "stop_reason": "refusal" if stop_reason == "guardrail_intervened" else stop_reason,
+                    "content": [
+                        {"type": "text", "text": block["text"]}
+                        for block in msg_content
+                        if isinstance(block, dict) and "text" in block
+                    ],
+                }
+
+            body = json.dumps(
+                {
+                    "anthropic_version": "bedrock-2023-05-31",
+                    "max_tokens": 1024,
+                    "temperature": 0.1,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+            )
             response = client.invoke_model(
                 modelId=self.settings.BEDROCK_MODEL_ID,
                 body=body,
@@ -76,21 +89,22 @@ class BedrockProvider(AIProvider):
                 accept="application/json",
             )
         except ClientError as exc:
-            code = exc.response.get("Error", {}).get("Code", "")
+            err_info = exc.response.get("Error", {})
+            code = err_info.get("Code", "")
+            msg = str(err_info.get("Message", ""))
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
             if (
                 code in _UNAVAILABLE_ERROR_CODES
                 or code in _MODEL_UNAVAILABLE_CODES
                 or (isinstance(status, int) and status >= 500)
                 or status == 429
+                or (code == "AccessDeniedException" and "currently being verified" in msg.lower())
             ):
                 raise ProviderUnavailable(f"bedrock {code or status}") from exc
             if code == "AccessDeniedException":
-                # Deliberate deny (e.g. model not granted) - do not fall back.
                 raise ProviderError(f"bedrock {code}") from exc
             raise ProviderError(f"bedrock {code or status}") from exc
         except BotoCoreError as exc:
-            # Connection/timeout failures at the botocore transport level.
             raise ProviderUnavailable(f"bedrock transport: {type(exc).__name__}") from exc
 
         raw = response.get("body")

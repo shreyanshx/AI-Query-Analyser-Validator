@@ -1,9 +1,9 @@
-"""Schema introspection service with an in-memory TTL cache.
+"""Schema introspection and read-only query service with an in-memory TTL cache.
 
-Normalized schemas are cached per (cognito_sub, connection fingerprint) so that
-data remains isolated by authenticated user. Optional data sampling is gated by
-``settings.ENABLE_DATA_SAMPLING`` plus a per-request opt-in flag, and sensitive
-columns are always excluded.
+Normalized schemas are cached per ``(cognito_sub, connection fingerprint)`` so
+that data remains isolated by authenticated user. Optional data sampling is
+gated by ``settings.ENABLE_DATA_SAMPLING`` plus a per-request opt-in flag, and
+sensitive columns are always excluded.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ logger = get_logger(__name__)
 
 
 class SchemaService:
-    """Introspects, normalizes, and caches database schema metadata."""
+    """Introspects, normalizes, caches schemas, and runs read-only queries."""
 
     def __init__(
         self,
@@ -35,6 +35,10 @@ class SchemaService:
         self._cache: TTLCache[str, NormalizedSchema] = TTLCache(
             maxsize=256, ttl=self._settings.SCHEMA_CACHE_TTL_SECONDS
         )
+
+    @property
+    def settings(self) -> Settings:
+        return self._settings
 
     @staticmethod
     def _cache_key(cognito_sub: str, config: ConnectionConfig) -> str:
@@ -69,10 +73,7 @@ class SchemaService:
         opt_in: bool,
         limit: int = 20,
     ) -> list[Any]:
-        """Return sample values only when sampling is globally and locally enabled.
-
-        Sensitive columns (by name) are never sampled.
-        """
+        """Return sample values only when sampling is globally and locally enabled."""
         if not self._settings.ENABLE_DATA_SAMPLING:
             raise PermissionError("Data sampling is disabled by configuration")
         if not opt_in:
@@ -82,3 +83,23 @@ class SchemaService:
 
         adapter: DBAdapter = self._adapter_factory(config)
         return adapter.sample_column(table, column, limit=limit)
+
+    def execute_readonly_query(
+        self,
+        config: ConnectionConfig,
+        sql: str,
+        limit: int | None = None,
+    ) -> tuple[list[str], list[list[Any]], bool]:
+        """Execute a pre-validated read-only SELECT query via the DB adapter."""
+        if not self._settings.READ_ONLY_EXECUTION_ENABLED:
+            raise PermissionError("Read-only query execution is disabled by configuration")
+        effective_limit = min(
+            int(limit or self._settings.QUERY_ROW_LIMIT),
+            self._settings.QUERY_ROW_LIMIT,
+        )
+        adapter: DBAdapter = self._adapter_factory(config)
+        return adapter.execute_readonly_query(
+            sql=sql,
+            limit=effective_limit,
+            timeout_seconds=self._settings.QUERY_TIMEOUT_SECONDS,
+        )

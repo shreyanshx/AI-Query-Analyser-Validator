@@ -1,8 +1,7 @@
-"""Connections router: test a connection, introspect its schema.
+"""Connections router: test a connection, introspect schema, and resolve DB ids.
 
-Connection metadata is stored in-memory keyed by the authenticated Cognito
-``sub`` so that connections are isolated per user. Passwords are held only as
-``SecretStr`` and are never returned to clients.
+Supports both per-user session connections AND IAM-authenticated / configured
+catalog databases exposed by ``/api/databases``.
 """
 
 from __future__ import annotations
@@ -13,10 +12,12 @@ from threading import Lock
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.auth.deps import CurrentUser, get_current_user
+from app.db.iam_auth import DatabaseCatalogService
 from app.logging_utils import get_logger
 from app.models.api_models import (
     ConnectionConfig,
     ConnectionInfo,
+    DatabaseEntry,
     TestConnectionResponse,
 )
 from app.models.schema_models import NormalizedSchema, Schema
@@ -31,22 +32,64 @@ _connections: dict[str, dict[str, ConnectionConfig]] = {}
 _store_lock = Lock()
 
 
-def _get_schema_service(request: Request) -> SchemaService:
+def get_schema_service(request: Request) -> SchemaService:
     service = getattr(request.app.state, "schema_service", None)
     if service is None:
-        service = SchemaService()
+        settings = getattr(request.app.state, "settings", None)
+        service = SchemaService(settings=settings)
         request.app.state.schema_service = service
     return service
 
 
-def get_connection_config(cognito_sub: str, connection_id: str) -> ConnectionConfig | None:
-    """Return a stored connection config for a user, or ``None`` if unknown.
+def get_catalog_service(request: Request) -> DatabaseCatalogService:
+    catalog = getattr(request.app.state, "db_catalog", None)
+    if catalog is None:
+        settings = getattr(request.app.state, "settings", None)
+        catalog = DatabaseCatalogService(settings=settings)
+        request.app.state.db_catalog = catalog
+    return catalog
 
-    Used by the validate/optimize routers to resolve a ``connection_id`` into
-    the connection metadata needed for schema-aware analysis.
-    """
+
+def get_connection_config(cognito_sub: str, connection_id: str) -> ConnectionConfig | None:
+    """Return a stored user connection config, or ``None`` if unknown."""
     with _store_lock:
         return _connections.get(cognito_sub, {}).get(connection_id)
+
+
+def resolve_connection_config(
+    request: Request,
+    cognito_sub: str,
+    connection_id: str,
+) -> ConnectionConfig | None:
+    """Resolve either a user-stored ``connection_id`` or a catalog ``db_id``."""
+    direct = get_connection_config(cognito_sub, connection_id)
+    if direct is not None:
+        return direct
+    catalog = get_catalog_service(request)
+    return catalog.get_config(connection_id)
+
+
+def list_user_database_entries(cognito_sub: str) -> list[DatabaseEntry]:
+    """Return user-added connections formatted as ``DatabaseEntry`` items."""
+    with _store_lock:
+        user_conns = dict(_connections.get(cognito_sub, {}))
+    return [
+        DatabaseEntry(
+            db_id=cid,
+            name=f"{cfg.database} ({cfg.host})",
+            dialect=cfg.dialect,
+            host=cfg.host,
+            port=cfg.port,
+            database=cfg.database,
+            username=cfg.username,
+            auth_mode=cfg.auth_mode,
+            read_only=True,
+            source="user-session",
+            status="available",
+            description=f"Custom {cfg.dialect} connection ({cfg.auth_mode} auth)",
+        )
+        for cid, cfg in user_conns.items()
+    ]
 
 
 def _to_info(connection_id: str, config: ConnectionConfig) -> ConnectionInfo:
@@ -57,6 +100,8 @@ def _to_info(connection_id: str, config: ConnectionConfig) -> ConnectionInfo:
         port=config.port,
         database=config.database,
         username=config.username,
+        auth_mode=config.auth_mode,
+        read_only=True,
     )
 
 
@@ -67,7 +112,7 @@ def test_connection(
     user: CurrentUser = Depends(get_current_user),
 ) -> TestConnectionResponse:
     """Test the connection, introspect schema, and store metadata for the user."""
-    service = _get_schema_service(request)
+    service = get_schema_service(request)
     try:
         schema: NormalizedSchema = service.get_schema(user.sub, config, force_refresh=True)
     except NotImplementedError as exc:
@@ -94,27 +139,20 @@ def test_connection(
 def get_connection_schema(
     connection_id: str,
     request: Request,
+    refresh: bool = False,
     user: CurrentUser = Depends(get_current_user),
 ) -> Schema:
-    """Return the normalized catalog schema for one of the user's connections.
-
-    Resolves the stored connection for ``(user.sub, connection_id)`` so one user
-    cannot read another user's connection (unknown ids yield 404). The returned
-    schema is catalog metadata only (table/column/index/foreign-key names and
-    types) sourced from the TTL-cached introspection performed at ``/test`` time
-    (introspecting on a cache miss). It contains no row data and no credentials,
-    and no user SQL is executed.
-    """
-    config = get_connection_config(user.sub, connection_id)
+    """Return the normalized catalog schema for a user or IAM-catalog connection."""
+    config = resolve_connection_config(request, user.sub, connection_id)
     if config is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Unknown connection",
         )
 
-    service = _get_schema_service(request)
+    service = get_schema_service(request)
     try:
-        schema: NormalizedSchema = service.get_schema(user.sub, config)
+        schema: NormalizedSchema = service.get_schema(user.sub, config, force_refresh=refresh)
     except NotImplementedError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 - surface as a clean 502
@@ -131,7 +169,7 @@ def get_connection_schema(
 def list_connections(
     user: CurrentUser = Depends(get_current_user),
 ) -> list[ConnectionInfo]:
-    """List the current user's connections (without secrets)."""
+    """List the current user's custom connections (without secrets)."""
     with _store_lock:
         user_conns = dict(_connections.get(user.sub, {}))
     return [_to_info(cid, cfg) for cid, cfg in user_conns.items()]

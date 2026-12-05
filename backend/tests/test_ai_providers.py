@@ -74,9 +74,10 @@ async def test_gemini_success_parses_suggestion(context: PromptContext) -> None:
     assert "users" in suggestion.suggested_sql
     assert suggestion.optimizations == ["Avoid SELECT *"]
 
-    # The API key must be sent in the request but never leak into the result.
+    # The API key must be sent in the header, never in the URL or result.
     sent_url = str(route.calls.last.request.url)
-    assert GEMINI_KEY in sent_url
+    assert GEMINI_KEY not in sent_url
+    assert route.calls.last.request.headers.get("x-goog-api-key") == GEMINI_KEY
     assert GEMINI_KEY not in suggestion.model_dump_json()
 
 

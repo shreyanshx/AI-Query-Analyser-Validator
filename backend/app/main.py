@@ -1,8 +1,8 @@
 """FastAPI application factory.
 
 ``create_app`` wires CORS, routers, and logging. ``GET /health`` is
-unauthenticated (for the ALB); all other routers require a valid Cognito JWT via
-the ``get_current_user`` dependency applied on the individual routes.
+unauthenticated (for the ALB); all ``/api/*`` routers require a valid Cognito
+JWT via the ``get_current_user`` dependency applied on individual routes.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import connections, health, optimize, validate
+from app.api import connections, databases, generate, health, optimize, query, validate
 from app.config import Settings, get_settings
 from app.logging_utils import configure_logging, get_logger
 
@@ -18,13 +18,7 @@ logger = get_logger(__name__)
 
 
 def _warn_on_insecure_config(settings: Settings) -> None:
-    """Emit startup warnings for config that is unsafe for production.
-
-    These are warnings (not hard failures) so local development stays
-    frictionless, but they make a misconfigured production deploy obvious in
-    CloudWatch. Protected routes additionally fail closed at request time when
-    Cognito is not fully configured (see ``app.auth.deps.get_current_user``).
-    """
+    """Emit startup warnings for config that is unsafe for production."""
     if not settings.cognito_fully_configured:
         logger.warning(
             "Cognito is not fully configured (COGNITO_USER_POOL_ID and "
@@ -34,8 +28,8 @@ def _warn_on_insecure_config(settings: Settings) -> None:
     if settings.cors_is_localhost_default:
         logger.warning(
             "CORS_ORIGINS is still the localhost development default "
-            "(http://localhost:5173). Set it to the real HTTPS SPA origin in "
-            "production or browser requests from the SPA will be rejected."
+            "(http://localhost:5173). Set it to the real SPA origin in "
+            "production or cross-origin browser requests will be rejected."
         )
 
 
@@ -47,7 +41,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="AI Query Analyser & Validator",
-        version="0.1.0",
+        version="0.2.0",
     )
     app.state.settings = settings
 
@@ -62,9 +56,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Unauthenticated health check for the ALB.
     app.include_router(health.router)
     # Authenticated routers (auth enforced per-route via get_current_user).
+    app.include_router(databases.router)
     app.include_router(connections.router)
     app.include_router(validate.router)
     app.include_router(optimize.router)
+    app.include_router(generate.router)
+    app.include_router(query.router)
 
     return app
 

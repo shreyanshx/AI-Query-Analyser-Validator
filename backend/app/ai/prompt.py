@@ -1,13 +1,9 @@
-"""Prompt construction and response parsing for the AI layer.
+"""Prompt construction and response parsing for SQL optimization & NL-to-SQL.
 
-:class:`PromptContext` carries only non-sensitive inputs: the user's SQL, the
-dialect, and a normalized schema *summary* (table / column / index names).
-Database credentials and raw sampled values are NEVER included - the only
-schema context is the opt-in structural metadata already introspected by the
-schema service.
-
-:func:`build_prompt` renders a strict-JSON instruction prompt. :func:`parse_response`
-extracts the JSON object the model returns and maps it to an :class:`AISuggestion`.
+:class:`PromptContext` carries only non-sensitive inputs: the user's SQL or
+natural-language prompt, the target SQL dialect, and a normalized schema
+summary (schemas, table names, column headers + types, primary keys, foreign
+keys, and indexes). Database credentials and sampled values are NEVER included.
 """
 
 from __future__ import annotations
@@ -18,12 +14,11 @@ from dataclasses import dataclass
 
 from app.models.schema_models import NormalizedSchema
 
-# Keys a well-formed model response is expected to contain.
-_SUGGESTED_SQL_KEYS = ("suggested_sql", "sql", "optimized_sql", "corrected_sql")
+_SUGGESTED_SQL_KEYS = ("suggested_sql", "generated_sql", "sql", "optimized_sql", "corrected_sql")
 _EXPLANATION_KEYS = ("explanation", "reason", "rationale")
 _OPTIMIZATIONS_KEYS = ("optimizations", "changes", "suggestions")
 
-_SYSTEM_INSTRUCTIONS = (
+_OPTIMIZE_INSTRUCTIONS = (
     "You are a careful SQL optimization assistant. Given a SQL statement, its "
     "dialect, and a database schema summary, return a corrected and optimized "
     "version of the SQL together with a short explanation and a list of the "
@@ -34,18 +29,29 @@ _SYSTEM_INSTRUCTIONS = (
     '"optimizations": array of strings}.'
 )
 
+_GENERATE_INSTRUCTIONS = (
+    "You are an expert SQL query generator and optimizer. Given a user's natural-"
+    "language question/prompt, the target SQL dialect, and the database schema "
+    "with table headers, columns, keys, and indexes, write a clean, read-only, "
+    "index-friendly SELECT query that answers the prompt accurately. Avoid "
+    "SELECT *, qualify columns on joins, include an appropriate LIMIT when "
+    "returning detail rows, and NEVER generate INSERT/UPDATE/DELETE/DROP/ALTER "
+    "statements. Do NOT invent tables or columns outside the provided schema. "
+    "Respond with STRICT JSON only (no markdown fences, no prose outside the JSON) "
+    'using exactly these keys: {"suggested_sql": string, "explanation": string, '
+    '"optimizations": array of strings}.'
+)
+
 
 @dataclass
 class PromptContext:
-    """Non-sensitive inputs used to build an AI prompt.
+    """Non-sensitive inputs used to build an AI optimization or NL-to-SQL prompt."""
 
-    Only structural schema metadata is included. No credentials, connection
-    strings, or sampled row values are ever placed here.
-    """
-
-    sql: str
+    sql: str = ""
     dialect: str = "postgres"
     schema_summary: str | None = None
+    mode: str = "optimize"  # "optimize" | "generate"
+    user_prompt: str | None = None
 
     @classmethod
     def from_schema(
@@ -54,24 +60,51 @@ class PromptContext:
         dialect: str = "postgres",
         schema: NormalizedSchema | None = None,
     ) -> PromptContext:
-        """Build a context, summarizing ``schema`` to structural metadata only."""
+        """Build an optimization context from structural schema metadata."""
         summary = summarize_schema(schema) if schema is not None else None
-        return cls(sql=sql, dialect=dialect, schema_summary=summary)
+        return cls(sql=sql, dialect=dialect, schema_summary=summary, mode="optimize")
+
+    @classmethod
+    def for_generation(
+        cls,
+        user_prompt: str,
+        dialect: str = "postgres",
+        schema: NormalizedSchema | None = None,
+    ) -> PromptContext:
+        """Build a Prompt-to-SQL generation context from structural schema metadata."""
+        summary = summarize_schema(schema) if schema is not None else None
+        return cls(
+            sql="",
+            dialect=dialect,
+            schema_summary=summary,
+            mode="generate",
+            user_prompt=user_prompt,
+        )
 
 
 def summarize_schema(schema: NormalizedSchema) -> str:
-    """Render a compact, non-sensitive schema summary.
-
-    Includes table names, column names + types, primary keys, and index
-    columns. Contains no credentials and no data values.
-    """
+    """Render a compact, non-sensitive schema & table-header summary."""
     lines: list[str] = []
     for table in schema.tables:
+        prefix = (
+            f"{table.schema_name}."
+            if table.schema_name and table.schema_name != "public"
+            else ""
+        )
         cols = ", ".join(
             f"{col.name} {col.data_type}" + (" PK" if col.is_primary_key else "")
             for col in table.columns
         )
-        lines.append(f"- {table.name}({cols})")
+        est = (
+            f" [~{table.row_estimate} rows]"
+            if table.row_estimate is not None and table.row_estimate > 0
+            else ""
+        )
+        lines.append(f"- {prefix}{table.name}({cols}){est}")
+        for fk in table.foreign_keys:
+            src_cols = ", ".join(fk.columns)
+            ref_cols = ", ".join(fk.referenced_columns)
+            lines.append(f"    FK ({src_cols}) -> {fk.referenced_table}({ref_cols})")
         for index in table.indexes:
             kind = "unique index" if index.unique else "index"
             lines.append(f"    {kind} {index.name} on ({', '.join(index.columns)})")
@@ -82,9 +115,17 @@ def summarize_schema(schema: NormalizedSchema) -> str:
 
 def build_prompt(context: PromptContext) -> str:
     """Render the full prompt string from a :class:`PromptContext`."""
-    schema_block = context.schema_summary or "(no schema provided; validate syntax only)"
+    schema_block = context.schema_summary or "(no schema provided; rely on standard SQL)"
+    if context.mode == "generate":
+        return (
+            f"{_GENERATE_INSTRUCTIONS}\n\n"
+            f"Dialect: {context.dialect}\n\n"
+            f"Schema & Table Headers:\n{schema_block}\n\n"
+            f"User request:\n{context.user_prompt or ''}\n\n"
+            "Return STRICT JSON now."
+        )
     return (
-        f"{_SYSTEM_INSTRUCTIONS}\n\n"
+        f"{_OPTIMIZE_INSTRUCTIONS}\n\n"
         f"Dialect: {context.dialect}\n\n"
         f"Schema:\n{schema_block}\n\n"
         f"SQL to optimize:\n{context.sql}\n\n"
@@ -93,13 +134,8 @@ def build_prompt(context: PromptContext) -> str:
 
 
 def _extract_json_object(text: str) -> dict:
-    """Extract the first JSON object from ``text``.
-
-    Tolerates markdown code fences and leading/trailing prose by locating the
-    first balanced ``{...}`` block when a direct parse fails.
-    """
+    """Extract the first JSON object from ``text`` (string-literal aware)."""
     stripped = text.strip()
-    # Strip common ```json ... ``` fences.
     fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", stripped, re.DOTALL)
     if fence:
         stripped = fence.group(1).strip()
@@ -111,13 +147,24 @@ def _extract_json_object(text: str) -> dict:
     except json.JSONDecodeError:
         pass
 
-    # Fall back to locating the first balanced object.
     start = stripped.find("{")
     while start != -1:
         depth = 0
+        in_string = False
+        escaped = False
         for end in range(start, len(stripped)):
             char = stripped[end]
-            if char == "{":
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
                 depth += 1
             elif char == "}":
                 depth -= 1
@@ -142,12 +189,7 @@ def _first_key(data: dict, keys: tuple[str, ...]) -> object | None:
 
 
 def parse_response(text: str, provider: str) -> tuple[str, str, list[str]]:
-    """Parse a raw model text response into suggestion fields.
-
-    Returns a tuple ``(suggested_sql, explanation, optimizations)``. Raises
-    :class:`ValueError` when no suggested SQL can be extracted. The provider
-    adapter wraps this into an :class:`~app.ai.base.AISuggestion`.
-    """
+    """Parse a raw model text response into ``(suggested_sql, explanation, optimizations)``."""
     data = _extract_json_object(text)
 
     suggested = _first_key(data, _SUGGESTED_SQL_KEYS)

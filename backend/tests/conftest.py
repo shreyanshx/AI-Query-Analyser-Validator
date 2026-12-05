@@ -136,6 +136,18 @@ class FakeAdapter(DBAdapter):
     def sample_column(self, table: str, column: str, limit: int = 20) -> list[Any]:
         return []
 
+    def execute_readonly_query(
+        self,
+        sql: str,
+        limit: int = 100,
+        timeout_seconds: int = 10,
+    ) -> tuple[list[str], list[list[Any]], bool]:
+        return (
+            ["id", "email"],
+            [[1, "alice@example.com"], [2, "bob@example.com"]][:limit],
+            False,
+        )
+
 
 @pytest.fixture
 def fake_adapter() -> type[FakeAdapter]:
@@ -168,6 +180,32 @@ def app(signer: Signer, test_settings: Settings, fake_adapter: type[FakeAdapter]
     application.state.schema_service = SchemaService(
         settings=test_settings,
         adapter_factory=lambda config: fake_adapter(config),
+    )
+    from app.db.iam_auth import DatabaseCatalogService
+
+    application.state.db_catalog = DatabaseCatalogService(
+        settings=test_settings,
+        rds_client_factory=lambda: type(
+            "_FakeRDS",
+            (),
+            {
+                "describe_db_instances": lambda self: {
+                    "DBInstances": [
+                        {
+                            "DBInstanceIdentifier": "aiqav-postgres",
+                            "Engine": "postgres",
+                            "DBName": "aiqavdb",
+                            "DBInstanceStatus": "available",
+                            "IAMDatabaseAuthenticationEnabled": True,
+                            "Endpoint": {
+                                "Address": "aiqav-postgres.abc123.ap-south-1.rds.amazonaws.com",
+                                "Port": 5432,
+                            },
+                        }
+                    ]
+                }
+            },
+        )(),
     )
     return application
 
