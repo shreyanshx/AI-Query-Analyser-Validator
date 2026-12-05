@@ -1,4 +1,4 @@
-/** Top navigation showing the logged-in user and a logout action. */
+/** Top navigation showing Database List, AI Query Workspace, and Logout. */
 
 import { NavLink, useNavigate } from 'react-router-dom';
 
@@ -15,12 +15,13 @@ export function NavBar(): JSX.Element {
 
   return (
     <nav className="navbar">
-      <div className="navbar-brand">AI Query Analyser</div>
+      <div className="navbar-brand">AI Query Analyser &amp; Validator</div>
       <div className="navbar-links">
-        <NavLink to="/analyzer">Analyzer</NavLink>
-        <NavLink to="/connections">Connections</NavLink>
+        <NavLink to="/databases">Databases</NavLink>
+        <NavLink to="/workspace">AI Query Editor</NavLink>
       </div>
       <div className="navbar-user">
+        <span className="iam-pill">IAM Read-Only Protected</span>
         {username && <span className="navbar-username">{username}</span>}
         <button type="button" className="link-button" onClick={onLogout}>
           Log out

@@ -1,11 +1,10 @@
 /**
  * TypeScript mirrors of the backend Pydantic API models
- * (backend/app/models/api_models.py and schema_models.py). Field names match
- * the backend exactly. The DB password is sent only in the request body and is
- * never echoed back nor persisted.
+ * (backend/app/models/api_models.py and schema_models.py).
  */
 
 export type Dialect = 'postgres' | 'mysql' | 'sqlserver' | 'sqlite' | 'oracle';
+export type AuthMode = 'iam' | 'password';
 
 export const DIALECTS: Dialect[] = ['postgres', 'mysql', 'sqlserver', 'sqlite', 'oracle'];
 
@@ -15,7 +14,9 @@ export interface ConnectionConfig {
   port: number;
   database: string;
   username: string;
-  password: string;
+  password?: string | null;
+  auth_mode?: AuthMode;
+  aws_region?: string | null;
   ssl?: boolean;
 }
 
@@ -26,6 +27,23 @@ export interface ConnectionInfo {
   port: number;
   database: string;
   username: string;
+  auth_mode: string;
+  read_only: boolean;
+}
+
+export interface DatabaseEntry {
+  db_id: string;
+  name: string;
+  dialect: string;
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  auth_mode: string;
+  read_only: boolean;
+  source: string;
+  status: string;
+  description: string;
 }
 
 export interface TestConnectionResponse {
@@ -109,4 +127,38 @@ export interface OptimizeResponse {
   is_suggestion_valid?: boolean | null;
   ai_available: boolean;
   ai_message?: string | null;
+}
+
+export interface GenerateQueryRequest {
+  prompt: string;
+  dialect: string;
+  connection_id?: string | null;
+}
+
+export interface GenerateQueryResponse {
+  prompt: string;
+  generated_sql: string;
+  explanation: string;
+  optimizations: Optimization[];
+  provider?: string | null;
+  is_valid: boolean;
+  validation: ValidationResult;
+  ai_available: boolean;
+  ai_message?: string | null;
+}
+
+export interface ExecuteQueryRequest {
+  sql: string;
+  connection_id: string;
+  limit?: number;
+}
+
+export interface ExecuteQueryResponse {
+  sql: string;
+  columns: string[];
+  rows: unknown[][];
+  row_count: number;
+  truncated: boolean;
+  execution_time_ms: number;
+  read_only_verified: boolean;
 }

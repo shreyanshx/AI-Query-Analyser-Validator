@@ -14,6 +14,11 @@ import { config } from '../config';
 import type {
   ConnectionConfig,
   ConnectionInfo,
+  DatabaseEntry,
+  ExecuteQueryRequest,
+  ExecuteQueryResponse,
+  GenerateQueryRequest,
+  GenerateQueryResponse,
   OptimizeRequest,
   OptimizeResponse,
   Schema,
@@ -27,7 +32,6 @@ export const api = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
-// Cached tokens so we only refresh when near expiry.
 let cachedTokens: SessionTokens | null = null;
 
 async function currentAccessToken(): Promise<string | null> {
@@ -46,6 +50,26 @@ async function currentAccessToken(): Promise<string | null> {
 /** Clear the in-memory token cache (used on logout). */
 export function clearTokenCache(): void {
   cachedTokens = null;
+}
+
+/** Extract a human-readable error message from an Axios/FastAPI error. */
+export function apiErrorMessage(err: unknown, fallback = 'Request failed'): string {
+  if (axios.isAxiosError(err)) {
+    const data = err.response?.data as { detail?: unknown } | undefined;
+    if (data && typeof data.detail === 'string' && data.detail.length > 0) {
+      return data.detail;
+    }
+    if (typeof err.message === 'string' && err.message.length > 0) {
+      return err.message;
+    }
+  }
+  if (err && typeof err === 'object' && 'message' in err) {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === 'string' && msg.length > 0) {
+      return msg;
+    }
+  }
+  return fallback;
 }
 
 api.interceptors.request.use(async (request: InternalAxiosRequestConfig) => {
@@ -71,6 +95,20 @@ api.interceptors.response.use(
 
 // --- Typed API functions matching the backend contract ---------------------
 
+export async function listDatabases(refresh = false): Promise<DatabaseEntry[]> {
+  const { data } = await api.get<DatabaseEntry[]>('/api/databases', {
+    params: refresh ? { refresh: true } : undefined,
+  });
+  return data;
+}
+
+export async function getDatabaseSchema(dbId: string, refresh = false): Promise<Schema> {
+  const { data } = await api.get<Schema>(`/api/databases/${encodeURIComponent(dbId)}/schema`, {
+    params: refresh ? { refresh: true } : undefined,
+  });
+  return data;
+}
+
 export async function testConnection(cfg: ConnectionConfig): Promise<TestConnectionResponse> {
   const { data } = await api.post<TestConnectionResponse>('/api/connections/test', cfg);
   return data;
@@ -95,5 +133,17 @@ export async function validateSql(req: ValidateRequest): Promise<ValidationResul
 
 export async function optimizeSql(req: OptimizeRequest): Promise<OptimizeResponse> {
   const { data } = await api.post<OptimizeResponse>('/api/optimize', req);
+  return data;
+}
+
+export async function generateSql(req: GenerateQueryRequest): Promise<GenerateQueryResponse> {
+  const { data } = await api.post<GenerateQueryResponse>('/api/generate', req);
+  return data;
+}
+
+export async function executeReadOnlyQuery(
+  req: ExecuteQueryRequest,
+): Promise<ExecuteQueryResponse> {
+  const { data } = await api.post<ExecuteQueryResponse>('/api/query', req);
   return data;
 }

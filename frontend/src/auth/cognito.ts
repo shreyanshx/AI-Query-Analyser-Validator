@@ -1,9 +1,9 @@
 /**
  * Thin wrapper around amazon-cognito-identity-js.
  *
- * Uses a PUBLIC Cognito app client with NO client secret. The browser only
- * ever handles the user's own tokens; it never touches AWS credentials or any
- * provider API key.
+ * Uses a PUBLIC Cognito app client with NO client secret. Lazily constructs the
+ * CognitoUserPool so missing local env vars produce a clear UI message instead
+ * of crashing module evaluation.
  */
 
 import {
@@ -17,21 +17,32 @@ import {
 
 import { config } from '../config';
 
-const userPool = new CognitoUserPool({
-  UserPoolId: config.cognitoUserPoolId,
-  ClientId: config.cognitoAppClientId,
-});
+let poolInstance: CognitoUserPool | null = null;
+
+function getUserPool(): CognitoUserPool {
+  if (!config.cognitoUserPoolId || !config.cognitoAppClientId) {
+    throw new Error(
+      'Cognito is not configured (set VITE_COGNITO_USER_POOL_ID and VITE_COGNITO_APP_CLIENT_ID).',
+    );
+  }
+  if (!poolInstance) {
+    poolInstance = new CognitoUserPool({
+      UserPoolId: config.cognitoUserPoolId,
+      ClientId: config.cognitoAppClientId,
+    });
+  }
+  return poolInstance;
+}
 
 export interface SessionTokens {
   accessToken: string;
   idToken: string;
   refreshToken: string;
-  /** Access-token expiry, seconds since epoch. */
   accessTokenExpiry: number;
 }
 
 function cognitoUser(email: string): CognitoUser {
-  return new CognitoUser({ Username: email, Pool: userPool });
+  return new CognitoUser({ Username: email, Pool: getUserPool() });
 }
 
 function toSessionTokens(session: CognitoUserSession): SessionTokens {
@@ -44,83 +55,102 @@ function toSessionTokens(session: CognitoUserSession): SessionTokens {
   };
 }
 
-/** Register a new user. Cognito emails a confirmation code. */
 export function signUp(email: string, password: string): Promise<ISignUpResult> {
   const attributes = [new CognitoUserAttribute({ Name: 'email', Value: email })];
   return new Promise((resolve, reject) => {
-    userPool.signUp(email, password, attributes, [], (err, result) => {
-      if (err || !result) {
-        reject(err ?? new Error('Sign-up failed'));
-        return;
-      }
-      resolve(result);
-    });
+    try {
+      getUserPool().signUp(email, password, attributes, [], (err, result) => {
+        if (err || !result) {
+          reject(err ?? new Error('Sign-up failed'));
+          return;
+        }
+        resolve(result);
+      });
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
-/** Confirm a sign-up with the emailed verification code. */
 export function confirmSignUp(email: string, code: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    cognitoUser(email).confirmRegistration(code, true, (err) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve();
-    });
+    try {
+      cognitoUser(email).confirmRegistration(code, true, (err) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve();
+      });
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
-/** Resend the email verification code. */
 export function resendCode(email: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    cognitoUser(email).resendConfirmationCode((err) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve();
-    });
+    try {
+      cognitoUser(email).resendConfirmationCode((err) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve();
+      });
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
-/** Authenticate and return the resulting session tokens. */
 export function signIn(email: string, password: string): Promise<SessionTokens> {
-  const user = cognitoUser(email);
-  const details = new AuthenticationDetails({ Username: email, Password: password });
   return new Promise((resolve, reject) => {
-    user.authenticateUser(details, {
-      onSuccess: (session) => resolve(toSessionTokens(session)),
-      onFailure: (err) => reject(err),
-    });
+    try {
+      const user = cognitoUser(email);
+      const details = new AuthenticationDetails({ Username: email, Password: password });
+      user.authenticateUser(details, {
+        onSuccess: (session) => resolve(toSessionTokens(session)),
+        onFailure: (err) => reject(err),
+      });
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
-/** Sign the current user out locally (clears cached tokens). */
 export function signOut(): void {
-  const user = userPool.getCurrentUser();
-  if (user) {
-    user.signOut();
+  try {
+    const user = getUserPool().getCurrentUser();
+    if (user) {
+      user.signOut();
+    }
+  } catch {
+    // Ignore when pool is unconfigured.
   }
 }
 
-/** Return the currently signed-in user's email, if any. */
 export function getCurrentUsername(): string | null {
-  return userPool.getCurrentUser()?.getUsername() ?? null;
+  try {
+    return getUserPool().getCurrentUser()?.getUsername() ?? null;
+  } catch {
+    return null;
+  }
 }
 
-/**
- * Return a valid session, refreshing the access token automatically when it is
- * expired. Rejects when there is no current user or the refresh token is no
- * longer valid.
- */
 export function getSession(): Promise<SessionTokens> {
-  const user = userPool.getCurrentUser();
+  let user: CognitoUser | null = null;
+  try {
+    user = getUserPool().getCurrentUser();
+  } catch (err) {
+    return Promise.reject(err);
+  }
   if (!user) {
     return Promise.reject(new Error('No authenticated user'));
   }
+  const activeUser = user;
   return new Promise((resolve, reject) => {
-    user.getSession((err: Error | null, session: CognitoUserSession | null) => {
+    activeUser.getSession((err: Error | null, session: CognitoUserSession | null) => {
       if (err || !session) {
         reject(err ?? new Error('No session'));
         return;
@@ -130,7 +160,7 @@ export function getSession(): Promise<SessionTokens> {
         return;
       }
       const refreshToken = session.getRefreshToken();
-      user.refreshSession(refreshToken, (refreshErr, refreshed) => {
+      activeUser.refreshSession(refreshToken, (refreshErr, refreshed) => {
         if (refreshErr || !refreshed) {
           reject(refreshErr ?? new Error('Session refresh failed'));
           return;
@@ -141,28 +171,32 @@ export function getSession(): Promise<SessionTokens> {
   });
 }
 
-/** Start a forgot-password flow; Cognito emails a reset code. */
 export function forgotPassword(email: string): Promise<void> {
-  const user = cognitoUser(email);
   return new Promise((resolve, reject) => {
-    user.forgotPassword({
-      onSuccess: () => resolve(),
-      onFailure: (err) => reject(err),
-    });
+    try {
+      cognitoUser(email).forgotPassword({
+        onSuccess: () => resolve(),
+        onFailure: (err) => reject(err),
+      });
+    } catch (err) {
+      reject(err);
+    }
   });
 }
 
-/** Complete a forgot-password flow with the emailed code and a new password. */
 export function confirmForgotPassword(
   email: string,
   code: string,
   newPassword: string,
 ): Promise<void> {
-  const user = cognitoUser(email);
   return new Promise((resolve, reject) => {
-    user.confirmPassword(code, newPassword, {
-      onSuccess: () => resolve(),
-      onFailure: (err) => reject(err),
-    });
+    try {
+      cognitoUser(email).confirmPassword(code, newPassword, {
+        onSuccess: () => resolve(),
+        onFailure: (err) => reject(err),
+      });
+    } catch (err) {
+      reject(err);
+    }
   });
 }

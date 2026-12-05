@@ -1,10 +1,6 @@
 /**
- * Shows the original vs AI-suggested SQL side by side with the explanation,
- * optimization list, serving provider, an is_suggestion_valid badge, the
- * performance-estimate disclaimer, and copy/export actions.
- *
- * When `ai_available` is false, a clear "AI temporarily unavailable" notice is
- * shown while the rule-based optimizations still render.
+ * Shows original vs AI/rule-suggested optimized SQL side by side with Apply,
+ * Copy, Export .sql, provider chip, validity badge, and optimization findings.
  */
 
 import { useState } from 'react';
@@ -14,9 +10,25 @@ import { downloadSql } from './exportSql';
 
 interface ComparisonViewProps {
   result: OptimizeResponse;
+  requestedAi?: boolean;
+  onApplySuggestion?: (sql: string) => void;
+  onRunSuggestion?: (sql: string) => void;
+  canRun?: boolean;
 }
 
-function CopyExport({ sql, label }: { sql: string; label: string }): JSX.Element {
+function CopyExport({
+  sql,
+  label,
+  onApply,
+  onRun,
+  canRun,
+}: {
+  sql: string;
+  label: string;
+  onApply?: (sql: string) => void;
+  onRun?: (sql: string) => void;
+  canRun?: boolean;
+}): JSX.Element {
   const [copied, setCopied] = useState(false);
 
   async function copy() {
@@ -31,6 +43,16 @@ function CopyExport({ sql, label }: { sql: string; label: string }): JSX.Element
 
   return (
     <div className="copy-export">
+      {onApply && sql && (
+        <button type="button" className="btn-secondary" onClick={() => onApply(sql)}>
+          Apply to Editor
+        </button>
+      )}
+      {onRun && canRun && sql && (
+        <button type="button" className="btn-success" onClick={() => onRun(sql)}>
+          Run Optimized
+        </button>
+      )}
       <button type="button" onClick={copy} disabled={!sql}>
         {copied ? 'Copied!' : 'Copy'}
       </button>
@@ -41,50 +63,55 @@ function CopyExport({ sql, label }: { sql: string; label: string }): JSX.Element
   );
 }
 
-export function ComparisonView({ result }: ComparisonViewProps): JSX.Element {
+export function ComparisonView({
+  result,
+  requestedAi = true,
+  onApplySuggestion,
+  onRunSuggestion,
+  canRun = false,
+}: ComparisonViewProps): JSX.Element {
   const suggested = result.suggested_sql ?? result.rewritten_sql ?? '';
   const hasSuggestion = suggested.trim().length > 0;
 
   return (
     <div className="comparison-view">
-      <h3>Analysis &amp; optimization</h3>
+      <h3>Auto-Suggested Optimization</h3>
 
-      {!result.ai_available && (
-        <div className="ai-unavailable">
-          AI temporarily unavailable
-          {result.ai_message ? ` — ${result.ai_message}` : ''}. Showing rule-based results.
-        </div>
+      {requestedAi && !result.ai_available && result.ai_message && (
+        <div className="ai-unavailable">{result.ai_message}</div>
       )}
 
       <div className="comparison-columns">
         <div className="comparison-col">
           <div className="comparison-col-head">
-            <h4>Original</h4>
+            <h4>Current Query</h4>
             <CopyExport sql={result.original_sql} label="original-query" />
           </div>
           <pre className="sql-block">{result.original_sql}</pre>
         </div>
         <div className="comparison-col">
           <div className="comparison-col-head">
-            <h4>Suggested</h4>
-            <CopyExport sql={suggested} label="suggested-query" />
+            <h4>Suggested Optimized Query</h4>
+            <CopyExport
+              sql={suggested}
+              label="suggested-query"
+              onApply={onApplySuggestion}
+              onRun={onRunSuggestion}
+              canRun={canRun}
+            />
           </div>
           {hasSuggestion ? (
             <pre className="sql-block">{suggested}</pre>
           ) : (
-            <p className="muted">No rewrite suggested.</p>
+            <p className="muted">Query is already concise — no structural rewrite required.</p>
           )}
         </div>
       </div>
 
       <div className="suggestion-meta">
-        {result.provider && (
-          <span className="meta-chip">Provider: {result.provider}</span>
-        )}
+        {result.provider && <span className="meta-chip">Provider: {result.provider}</span>}
         {result.is_suggestion_valid !== null && result.is_suggestion_valid !== undefined && (
-          <span
-            className={`validity-badge ${result.is_suggestion_valid ? 'ok' : 'bad'}`}
-          >
+          <span className={`validity-badge ${result.is_suggestion_valid ? 'ok' : 'bad'}`}>
             Suggestion {result.is_suggestion_valid ? 'validated' : 'not validated'}
           </span>
         )}
@@ -92,14 +119,14 @@ export function ComparisonView({ result }: ComparisonViewProps): JSX.Element {
 
       {result.explanation && (
         <div className="explanation">
-          <h4>Explanation</h4>
+          <h4>AI Explanation</h4>
           <p>{result.explanation}</p>
         </div>
       )}
 
       {result.optimizations.length > 0 && (
         <div className="optimizations">
-          <h4>Optimizations ({result.optimizations.length})</h4>
+          <h4>Optimization Findings ({result.optimizations.length})</h4>
           <ul>
             {result.optimizations.map((opt, idx) => (
               <li key={`${opt.rule}-${idx}`} className={`opt-${opt.severity}`}>

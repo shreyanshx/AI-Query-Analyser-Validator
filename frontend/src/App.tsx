@@ -4,6 +4,7 @@ import { RequireAuth } from './auth/RequireAuth';
 import { NavBar } from './components/NavBar';
 import { Analyzer } from './pages/Analyzer';
 import { ConnectionManager } from './pages/ConnectionManager';
+import { DatabaseList } from './pages/DatabaseList';
 import { ConfirmSignUp } from './pages/auth/ConfirmSignUp';
 import { ForgotPassword } from './pages/auth/ForgotPassword';
 import { Login } from './pages/auth/Login';
@@ -29,6 +30,36 @@ export default function App(): JSX.Element {
       <Route path="/reset-password" element={<ResetPassword />} />
 
       <Route
+        path="/databases"
+        element={
+          <RequireAuth>
+            <AppLayout>
+              <DatabaseList />
+            </AppLayout>
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/workspace"
+        element={
+          <RequireAuth>
+            <AppLayout>
+              <Analyzer />
+            </AppLayout>
+          </RequireAuth>
+        }
+      />
+      <Route
+        path="/workspace/:dbId"
+        element={
+          <RequireAuth>
+            <AppLayout>
+              <Analyzer />
+            </AppLayout>
+          </RequireAuth>
+        }
+      />
+      <Route
         path="/analyzer"
         element={
           <RequireAuth>
@@ -49,8 +80,8 @@ export default function App(): JSX.Element {
         }
       />
 
-      <Route path="/" element={<Navigate to="/analyzer" replace />} />
-      <Route path="*" element={<Navigate to="/analyzer" replace />} />
+      <Route path="/" element={<Navigate to="/databases" replace />} />
+      <Route path="*" element={<Navigate to="/databases" replace />} />
     </Routes>
   );
 }

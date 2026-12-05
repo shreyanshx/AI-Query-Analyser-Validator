@@ -24,7 +24,7 @@ export function Login(): JSX.Element {
     try {
       await login(email, password);
       const state = location.state as LocationState | null;
-      navigate(state?.from?.pathname ?? '/analyzer', { replace: true });
+      navigate(state?.from?.pathname ?? '/databases', { replace: true });
     } catch (err) {
       setError(authErrorMessage(err));
     } finally {

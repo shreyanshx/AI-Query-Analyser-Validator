@@ -8,7 +8,7 @@
 
 import { useEffect, useState, type FormEvent } from 'react';
 
-import { getConnectionSchema, listConnections, testConnection } from '../api/client';
+import { apiErrorMessage, getConnectionSchema, listConnections, testConnection } from '../api/client';
 import {
   DIALECTS,
   type ConnectionConfig,
@@ -55,11 +55,7 @@ export function ConnectionManager(): JSX.Element {
     try {
       setSchema(await getConnectionSchema(connectionId));
     } catch (err) {
-      const message =
-        err && typeof err === 'object' && 'message' in err
-          ? String((err as { message?: unknown }).message)
-          : 'Could not load schema';
-      setSchemaError(message);
+      setSchemaError(apiErrorMessage(err, 'Could not load schema'));
     } finally {
       setSchemaLoading(false);
     }
@@ -103,11 +99,7 @@ export function ConnectionManager(): JSX.Element {
       // Render the introspected schema tree for the just-tested connection.
       await loadSchema(response.connection.connection_id);
     } catch (err) {
-      const message =
-        err && typeof err === 'object' && 'message' in err
-          ? String((err as { message?: unknown }).message)
-          : 'Connection test failed';
-      setError(message);
+      setError(apiErrorMessage(err, 'Connection test failed'));
     } finally {
       setBusy(false);
     }

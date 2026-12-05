@@ -1,4 +1,4 @@
-/** SQL editor backed by Monaco with a debounced change callback. */
+/** SQL editor backed by Monaco with fresh-callback debounced change handling. */
 
 import Editor from '@monaco-editor/react';
 import { useEffect, useRef } from 'react';
@@ -17,9 +17,14 @@ export function SqlEditor({
   onChange,
   onDebouncedChange,
   debounceMs = 400,
-  height = '320px',
+  height = '280px',
 }: SqlEditorProps): JSX.Element {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestDebounced = useRef(onDebouncedChange);
+
+  useEffect(() => {
+    latestDebounced.current = onDebouncedChange;
+  }, [onDebouncedChange]);
 
   useEffect(() => {
     return () => {
@@ -32,11 +37,13 @@ export function SqlEditor({
   function handleChange(next: string | undefined) {
     const text = next ?? '';
     onChange(text);
-    if (onDebouncedChange) {
+    if (latestDebounced.current) {
       if (timer.current) {
         clearTimeout(timer.current);
       }
-      timer.current = setTimeout(() => onDebouncedChange(text), debounceMs);
+      timer.current = setTimeout(() => {
+        latestDebounced.current?.(text);
+      }, debounceMs);
     }
   }
 
