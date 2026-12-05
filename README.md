@@ -1,158 +1,92 @@
 # AI Query Analyser & Validator (AIQAV)
 
-AIQAV is a web platform that helps developers and analysts **validate, analyse,
-and improve SQL** across dialects, with AI-assisted suggestions - **without ever
-executing their queries**. You connect a database (read-only introspection
-only), paste or write SQL, and get deterministic validation plus optimization
-and rewrite suggestions grounded in your real schema.
+AIQAV is an AI-assisted SQL query validation, optimization, and read-only exploration platform hosted on AWS (`EC2 t3.micro` + `ALB` + private `RDS PostgreSQL` with **IAM Role Read-Only Authentication**).
 
-> ### Safety guarantee (read this first)
-> **No SQL is ever executed.** Neither the SQL you enter nor any SQL the AI
-> generates is run against your database. Connections are used only for
-> connection checks, catalog/schema introspection, statistics, and strictly
-> opt-in, limited data sampling.
->
-> **Credentials never leave the server.** Database credentials are never sent
-> to any AI provider and are never returned to the browser. AI provider keys
-> live in AWS Secrets Manager (or the EC2 IAM role for Bedrock) and are never
-> embedded in the frontend bundle or exposed to the client.
+After signing in via **Amazon Cognito**, users land on the **Database List** webpage, select a database, and enter the **AI Query Editor Workspace** — where AI automatically reads the database's schemas, tables, and column headers, auto-suggests optimized queries as SQL is typed, translates natural-language prompts into SQL (**Prompt & Query**), and runs strictly read-only `SELECT` queries.
 
-## What it does
+> ### Multi-Layer Database Protection
+> 1. **IAM Role Read-Only Authentication (`rds_iam`)**: The EC2 instance connects to RDS PostgreSQL using short-lived 15-minute AWS IAM auth tokens (`rds-db:connect`) scoped exclusively to the `aiqav_readonly` PostgreSQL role — no static database passwords are stored, logged, or sent to the browser/AI.
+> 2. **PostgreSQL Engine Enforcement**: `aiqav_readonly` has `SELECT`-only privileges on tables plus `default_transaction_read_only = on` and `statement_timeout = '10s'`.
+> 3. **SQLGlot AST Guard**: Before any `/api/query` call reaches the database, `SqlValidator.ensure_readonly_select` parses the AST and rejects any non-`SELECT` statement, multi-statement batch, `SELECT INTO`, or data-modifying CTE.
 
-- **Deterministic validation** of all supported statement types (not just
-  `SELECT`) using SQLGlot parsing against the connected dialect.
-- **Schema-aware analysis** using a cached, normalized view of your database
-  schema so validation and suggestions reflect your real tables and columns.
-- **AI-assisted optimization and rewrites** through a provider abstraction with
-  a configurable fallback chain (**Gemini -> Amazon Bedrock -> OpenAI ->
-  Anthropic**). Every AI-generated suggestion is **re-validated** by the
-  deterministic parser before it is shown as valid.
-- **Authentication via Amazon Cognito** (public app client, no secret). The
-  backend validates JWTs and isolates each user's connections and analyses by
-  their Cognito `sub`.
+## Key Capabilities
 
-## Known limitations (MVP scope)
+- **Webpage Database List (`/databases`)**: Automatically discovers RDS PostgreSQL databases in the region via the EC2 IAM role (`rds:DescribeDBInstances`) alongside any preconfigured or session-connected databases.
+- **Automatic Schema & Table-Header Introspection**: Selecting a database opens `/workspace/:dbId`, immediately loading schemas, tables, column headers, types, primary keys, foreign keys, and indexes into the sidebar explorer and AI context.
+- **Live Validation + Auto-Suggested Query Optimization**: As you type SQL, AIQAV validates syntax & schema references (`POST /api/validate`) and auto-suggests an optimized rewrite (`POST /api/optimize`) using static SQLGlot rules plus the configurable AI fallback chain (**Gemini -> Amazon Bedrock -> OpenAI -> Anthropic**). Every AI suggestion is deterministically re-validated.
+- **Natural-Language Prompt & Query (`POST /api/generate`)**: Ask questions in plain English to generate schema-grounded, index-friendly `SELECT` queries — and optionally run them in one click (**Prompt & Run**).
+- **Read-Only Query Execution (`POST /api/query`)**: Execute verified `SELECT` queries inside an explicit read-only transaction with row caps and CSV export.
 
-- **Live-database features are PostgreSQL-only.** Syntax validation works across
-  all listed dialects (PostgreSQL, MySQL, SQL Server, SQLite, Oracle) via
-  SQLGlot, but anything that needs a live connection - connection testing,
-  schema introspection, and opt-in data sampling - is implemented only for
-  PostgreSQL. Selecting another dialect for a *live connection* raises
-  `NotImplementedError`; its schema-aware validation and AI suggestions are not
-  available until that adapter is added (`backend/app/db/factory.py`). You can
-  still run dialect-aware **syntax** validation for any supported dialect
-  without a connection. The dialect dropdown in the SPA reflects parse-time
-  support; schema-aware features assume a PostgreSQL connection.
-- **Performance findings are estimates.** Optimizations come from static AST
-  analysis, not query plans; `EXPLAIN`-based planning is gated off by default.
-
-## Architecture
-
-A React (Vite + TypeScript) SPA and a FastAPI (Python 3.11) backend run on **one
-raw Amazon EC2 `t3.micro`** behind an Application Load Balancer. No Docker, no
-ECS/Fargate, no S3/CloudFront.
+## AWS Cloud Architecture (`ap-south-1`)
 
 ```
-Route 53 -> ALB (HTTPS via ACM) --HTTP--> EC2 t3.micro
-                                            |
-                                 Nginx :80  --> /var/www/aiqav  (React SPA, SPA fallback)
-                                            |-> /api/   -> 127.0.0.1:8000  (FastAPI)
-                                            |-> /health -> 127.0.0.1:8000/health (ALB check)
-                                                         |
-                                   Gunicorn + Uvicorn workers under systemd
-                                              app.main:app
+User Browser
+   |-- Cognito SRP Auth ----------> Amazon Cognito User Pool (Public Client)
+   |-- HTTP/HTTPS + Bearer JWT ---> Internet-Facing AWS ALB (Public Subnets A/B)
+                                          |
+                                      HTTP :80 (ALB SG only)
+                                          v
+                               EC2 t3.micro (Amazon Linux 2023)
+                                 ├─ Nginx :80 (/var/www/aiqav SPA + /api proxy)
+                                 └─ FastAPI :8000 (Gunicorn + Uvicorn, systemd)
+                                          |
+                     ┌────────────────────┴────────────────────┐
+                     | IAM Token (rds-db:connect, TLS :5432)   | IAM Role
+                     v                                         v
+          Private RDS PostgreSQL                     Amazon Bedrock / Secrets Mgr
+      (Private Subnets A/B, EC2 SG only)              + CloudWatch Logs
+        Role: aiqav_readonly (SELECT only)
 ```
 
-- **Frontend**: built with `npm run build` (emits `frontend/dist`), served as
-  static files by Nginx with SPA fallback to `index.html`.
-- **Backend**: FastAPI `app.main:app` on port **8000**, run by Gunicorn with
-  Uvicorn workers under systemd (`Restart=always`).
-- **Auth**: Amazon Cognito User Pool + public app client.
-- **Secrets**: AWS Secrets Manager; Bedrock via the EC2 IAM role (no static key).
-- **Observability**: CloudWatch logs, with credentials always redacted.
-
-Repository layout:
+## Repository Structure
 
 ```
-backend/      FastAPI app (app/main.py, app/config.py, app/api/, app/services/, ...)
-frontend/     React + Vite SPA (src/, vite.config.ts)
-deployment/   nginx/aiqav.conf, systemd/aiqav-backend.service, bootstrap.sh, README.md
-.env.example  All backend + frontend config vars (placeholders only)
+backend/                 FastAPI app (IAM DB auth, catalog, validator, optimizer, AI, read-only query)
+frontend/                React + TypeScript SPA (DatabaseList, AI Query Workspace, Cognito auth)
+deployment/
+  cloudformation/        aiqav-infra.yaml (VPC, Subnets, SGs, Cognito, RDS IAM, ALB, EC2, Route 53)
+  nginx/aiqav.conf       Nginx SPA + /api + /health reverse proxy
+  systemd/               aiqav-backend.service (Gunicorn + Uvicorn worker)
+  init_rds_readonly.py   Idempotent RDS read-only IAM role + sample schema initializer
+  bootstrap.sh           Idempotent Amazon Linux 2023 / Ubuntu provisioner
 ```
 
-## Local development
+## One-Command AWS Deployment (CloudFormation)
 
-Requires **Python 3.11** (via `uv`/`pyenv`) and **Node 20+**.
-
-### Backend
+Deploy the entire stack (VPC, Public/Private Subnets, 3-Tier Security Groups, Cognito User Pool, Private RDS PostgreSQL with IAM Auth, ALB, and Amazon Linux 2023 `t3.micro`) using AWS CLI:
 
 ```bash
+aws cloudformation deploy \
+  --template-file deployment/cloudformation/aiqav-infra.yaml \
+  --stack-name aiqav-stack \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --region ap-south-1 \
+  --profile shruti
+```
+
+Retrieve the live ALB application URL and Cognito IDs:
+
+```bash
+aws cloudformation describe-stacks \
+  --stack-name aiqav-stack \
+  --region ap-south-1 \
+  --profile shruti \
+  --query "Stacks[0].Outputs"
+```
+
+*(Optional)* Pass `--parameter-overrides DomainName=sql.example.com` to also provision a **Route 53 Public Hosted Zone** and alias `A` record pointing to the ALB.
+
+## Local Development & Testing
+
+```bash
+# Backend
 cd backend
 uv venv --python 3.11
 uv pip install -e '.[dev]'
-cp ../.env.example .env   # then fill in Cognito/AI values as needed
-uv run uvicorn app.main:app --reload
-```
-
-The backend listens on `http://localhost:8000`. `GET /health` is public; all
-`/api/*` routes require a valid Cognito JWT.
-
-### Frontend
-
-```bash
-cd frontend
-npm install
-cp ../.env.example .env    # keep only the VITE_* vars; set your Cognito ids
-npm run dev
-```
-
-The Vite dev server runs on `http://localhost:5173` and proxies `/api` to the
-backend on `:8000` (see `frontend/vite.config.ts`), so the SPA and API share an
-origin during development.
-
-## Testing
-
-```bash
-# Backend: lint, format check, and unit tests (external DB/AI calls are mocked)
-cd backend
-uv run ruff check .
-uv run black --check .
 uv run pytest -q
 
-# Frontend: type-check + production build (primary gate)
+# Frontend
 cd ../frontend
+npm install
 npm run build
-# optional unit tests
-npx vitest run
 ```
-
-Tests never require a live database or real AI provider credentials; all
-external calls are mockable.
-
-## Deployment (raw EC2)
-
-See [`deployment/README.md`](deployment/README.md) for the full step-by-step
-guide. In short:
-
-1. Launch an EC2 `t3.micro` with the IAM instance profile described in the
-   deployment guide, and a security group allowing `:80` from the ALB only.
-2. Run the idempotent provisioner:
-   ```bash
-   sudo REPO_URL=https://github.com/REPLACE_ME_ORG/AI-Query-Analyser-Validator.git \
-        REPO_BRANCH=main bash deployment/bootstrap.sh
-   ```
-   It installs Python 3.11, Node 20+, and Nginx; builds the frontend into
-   `/var/www/aiqav`; creates the backend venv; installs
-   [`deployment/nginx/aiqav.conf`](deployment/nginx/aiqav.conf) and
-   [`deployment/systemd/aiqav-backend.service`](deployment/systemd/aiqav-backend.service);
-   and enables the services.
-3. Put an ALB in front terminating HTTPS with ACM, health-checking `/health`;
-   add a Route 53 alias record; configure the Cognito User Pool, Secrets
-   Manager secret, and CloudWatch logging as described in the guide.
-
-## Configuration
-
-Every backend and frontend configuration variable is documented with
-placeholder values in [`.env.example`](.env.example). Backend values are read by
-`backend/app/config.py`; `VITE_*` values are public build-time config for the
-frontend. Real secrets belong in AWS Secrets Manager, never in the repository.

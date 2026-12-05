@@ -1,0 +1,539 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  AI Query Analyser & Validator (AIQAV) — Complete AWS Infrastructure Stack:
+  VPC (2 Public + 2 Private Subnets), 3-Tier Security Groups (ALB -> EC2 -> RDS),
+  Amazon Cognito User Pool + Public App Client, Private RDS PostgreSQL (IAM DB Auth),
+  Secrets Manager, CloudWatch Logs, Internet-facing ALB, optional Route 53 Public Hosted Zone,
+  and Amazon Linux 2023 EC2 t3.micro with IAM Read-Only DB Role.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: aiqav
+  RepoUrl:
+    Type: String
+    Default: https://github.com/shreyanshx/AI-Query-Analyser-Validator.git
+  RepoBranch:
+    Type: String
+    Default: feature/sql-analyzer-platform
+  EC2InstanceType:
+    Type: String
+    Default: t3.micro
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+  DBName:
+    Type: String
+    Default: aiqavdb
+  IAMReadOnlyDBUser:
+    Type: String
+    Default: aiqav_readonly
+  BedrockModelId:
+    Type: String
+    Default: apac.amazon.nova-lite-v1:0
+  DomainName:
+    Type: String
+    Default: ''
+    Description: Optional domain name. Leave empty to access directly via ALB DNS URL; set to create a Route 53 Public Hosted Zone + Alias record.
+  LatestAL2023AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  HasDomainName: !Not [!Equals [!Ref DomainName, '']]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. VPC, Subnets (2 Public + 2 Private across 2 AZs), IGW, Route Tables
+  # ---------------------------------------------------------------------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-vpc'
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-igw'
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.42.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-public-a'
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.42.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-public-b'
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: 10.42.11.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-private-a'
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: 10.42.12.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-private-b'
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-public-rt'
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-private-rt'
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------------------
+  # 2. Security Groups (ALB -> EC2 -> Private RDS)
+  # ---------------------------------------------------------------------------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Internet-facing ALB HTTP access
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-alb-sg'
+
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EC2 web/backend tier - inbound HTTP strictly from ALB only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-ec2-sg'
+
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private RDS PostgreSQL - inbound 5432 strictly from EC2 tier only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref EC2SecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-rds-sg'
+
+  # ---------------------------------------------------------------------------
+  # 3. Amazon Cognito User Pool & Public App Client (No Client Secret)
+  # ---------------------------------------------------------------------------
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${ProjectName}-user-pool'
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${ProjectName}-spa-public-client'
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  # ---------------------------------------------------------------------------
+  # 4. Secrets Manager & CloudWatch Logs
+  # ---------------------------------------------------------------------------
+  AppBackendSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${ProjectName}/backend-config'
+      Description: AI provider API keys and model configuration for AIQAV backend
+      SecretString: !Sub |
+        {
+          "BEDROCK_REGION": "${AWS::Region}",
+          "BEDROCK_MODEL_ID": "${BedrockModelId}",
+          "GEMINI_API_KEY": "",
+          "OPENAI_API_KEY": "",
+          "ANTHROPIC_API_KEY": ""
+        }
+
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/backend'
+      RetentionInDays: 14
+
+  # ---------------------------------------------------------------------------
+  # 5. Private RDS PostgreSQL with IAM Database Authentication Enabled
+  # ---------------------------------------------------------------------------
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for AIQAV RDS PostgreSQL
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-db-subnets'
+
+  RDSInstance:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${ProjectName}-postgres'
+      Engine: postgres
+      EngineVersion: '16.11'
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: 20
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DBName
+      MasterUsername: postgres
+      ManageMasterUserPassword: true
+      EnableIAMDatabaseAuthentication: true
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RDSSecurityGroup
+      BackupRetentionPeriod: 1
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-postgres'
+
+  # ---------------------------------------------------------------------------
+  # 6. EC2 IAM Role (Read-Only IAM DB Connect + RDS Discovery + Bedrock + SSM)
+  # ---------------------------------------------------------------------------
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-ec2-role-${AWS::Region}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: AIQAVLeastPrivilegePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DiscoverRDSDatabases
+                Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                Resource: '*'
+              - Sid: IAMReadOnlyDBConnect
+                Effect: Allow
+                Action:
+                  - rds-db:connect
+                Resource:
+                  - !Sub 'arn:aws:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:*/${IAMReadOnlyDBUser}'
+              - Sid: ReadSecrets
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref AppBackendSecret
+                  - !GetAtt RDSInstance.MasterUserSecret.SecretArn
+              - Sid: InvokeBedrockModels
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - 'arn:aws:bedrock:*::foundation-model/*'
+                  - !Sub 'arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*'
+              - Sid: CloudWatchAppLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub '${AppLogGroup.Arn}:*'
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub '${ProjectName}-ec2-profile-${AWS::Region}'
+      Roles:
+        - !Ref EC2Role
+
+  # ---------------------------------------------------------------------------
+  # 7. Internet-Facing Application Load Balancer
+  # ---------------------------------------------------------------------------
+  ALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Name: !Sub '${ProjectName}-alb'
+      Scheme: internet-facing
+      Type: application
+      Subnets:
+        - !Ref PublicSubnetA
+        - !Ref PublicSubnetB
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-alb'
+
+  # ---------------------------------------------------------------------------
+  # 8. EC2 t3.micro (Amazon Linux 2023) Running Nginx + FastAPI
+  # ---------------------------------------------------------------------------
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    DependsOn: RDSInstance
+    Properties:
+      ImageId: !Ref LatestAL2023AmiId
+      InstanceType: !Ref EC2InstanceType
+      SubnetId: !Ref PublicSubnetA
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      IamInstanceProfile: !Ref EC2InstanceProfile
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 16
+            VolumeType: gp3
+            Encrypted: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${ProjectName}-ec2-app'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee /var/log/aiqav-userdata.log | logger -t aiqav-userdata -s 2>/dev/console) 2>&1
+
+          mkdir -p /etc/aiqav
+
+          cat <<'EOF' > /etc/aiqav/frontend.env
+          VITE_COGNITO_USER_POOL_ID=${CognitoUserPool}
+          VITE_COGNITO_APP_CLIENT_ID=${CognitoUserPoolClient}
+          VITE_AWS_REGION=${AWS::Region}
+          VITE_API_BASE_URL=
+          EOF
+
+          cat <<'EOF' > /etc/aiqav/backend.env
+          AWS_REGION=${AWS::Region}
+          COGNITO_USER_POOL_ID=${CognitoUserPool}
+          COGNITO_APP_CLIENT_ID=${CognitoUserPoolClient}
+          COGNITO_TOKEN_USE=access
+          AI_PROVIDER_ORDER=gemini,bedrock,openai,anthropic
+          BEDROCK_REGION=${AWS::Region}
+          BEDROCK_MODEL_ID=${BedrockModelId}
+          SECRETS_MANAGER_SECRET_ID=${AppBackendSecret}
+          IAM_DB_AUTH_ENABLED=true
+          IAM_DB_USERNAME=${IAMReadOnlyDBUser}
+          DEFAULT_DB_NAME=${DBName}
+          RDS_AUTO_DISCOVERY=true
+          READ_ONLY_EXECUTION_ENABLED=true
+          QUERY_ROW_LIMIT=200
+          QUERY_TIMEOUT_SECONDS=10
+          SCHEMA_CACHE_TTL_SECONDS=300
+          CORS_ORIGINS=http://${ALB.DNSName}
+          EOF
+
+          # Fix AL2023 default nginx.conf server block listening on :80 if needed before bootstrap
+          dnf -y install git
+
+          export REPO_URL="${RepoUrl}"
+          export REPO_BRANCH="${RepoBranch}"
+          export AWS_REGION="${AWS::Region}"
+          export RDS_HOST="${RDSInstance.Endpoint.Address}"
+          export RDS_PORT="${RDSInstance.Endpoint.Port}"
+          export RDS_DB_NAME="${DBName}"
+          export RDS_MASTER_SECRET_ARN="${RDSInstance.MasterUserSecret.SecretArn}"
+          export IAM_DB_USERNAME="${IAMReadOnlyDBUser}"
+
+          rm -rf /tmp/aiqav-bootstrap
+          git clone --branch "${RepoBranch}" "${RepoUrl}" /tmp/aiqav-bootstrap
+          bash /tmp/aiqav-bootstrap/deployment/bootstrap.sh
+          rm -rf /tmp/aiqav-bootstrap
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub '${ProjectName}-tg'
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VPC
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckPath: /health
+      HealthCheckProtocol: HTTP
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      Matcher:
+        HttpCode: '200'
+      Targets:
+        - Id: !Ref EC2Instance
+          Port: 80
+
+  ALBHttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------------------
+  # 9. Optional Route 53 Public Hosted Zone + Alias Record (when DomainName set)
+  # ---------------------------------------------------------------------------
+  PublicHostedZone:
+    Type: AWS::Route53::HostedZone
+    Condition: HasDomainName
+    Properties:
+      Name: !Ref DomainName
+
+  DomainAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Condition: HasDomainName
+    Properties:
+      HostedZoneId: !Ref PublicHostedZone
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !GetAtt ALB.DNSName
+        HostedZoneId: !GetAtt ALB.CanonicalHostedZoneID
+        EvaluateTargetHealth: true
+
+Outputs:
+  ApplicationURL:
+    Description: Public URL for the AI Query Analyser & Validator web portal
+    Value: !Sub 'http://${ALB.DNSName}'
+  ALBDNSName:
+    Description: Application Load Balancer DNS name
+    Value: !GetAtt ALB.DNSName
+  VPCId:
+    Description: Provisioned VPC ID
+    Value: !Ref VPC
+  EC2InstanceId:
+    Description: EC2 t3.micro instance ID (Amazon Linux 2023)
+    Value: !Ref EC2Instance
+  RDSEndpoint:
+    Description: Private RDS PostgreSQL endpoint
+    Value: !GetAtt RDSInstance.Endpoint.Address
+  CognitoUserPoolId:
+    Description: Amazon Cognito User Pool ID
+    Value: !Ref CognitoUserPool
+  CognitoAppClientId:
+    Description: Amazon Cognito Public App Client ID
+    Value: !Ref CognitoUserPoolClient
+  ReadOnlyDBRole:
+    Description: PostgreSQL IAM Read-Only role enforced by EC2 IAM policy
+    Value: !Ref IAMReadOnlyDBUser
